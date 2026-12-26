@@ -116,6 +116,16 @@ class Helix20InstallTests(Fixtures):
         self.action('update')
         self.assertIn('Scaler FFX bridge', self.m.game_settings(self.game)['reason'])
 
+    def test_bg3_dx11_settings_stay_closed_after_in_game_upscaler_change(self):
+        self.scaler_game()
+        self.game.update(source='Steam', appid='1086940')
+        write(self.root / 'bin/bg3_dx11.exe', pe())
+        self.modern20_package()
+        self.action('install')
+        ini = self.root / 'bin/OptiScaler.ini'
+        ini.write_text(ini.read_text().replace('Dx11Upscaler=ffx_12', 'Dx11Upscaler=fsr31'))
+        self.assertFalse(self.m.game_settings(self.game)['available'])
+
     def test_fresh_scaler_install_rejects_missing_fg_payload_before_writes(self):
         self.scaler_game()
         self.modern20_package('HelixSR-fsrfg/helixsr-fg/hxfg_data.bin')

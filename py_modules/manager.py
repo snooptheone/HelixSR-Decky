@@ -934,9 +934,10 @@ class Manager:
                 raise ValueError('Settings file is not owned by this installation')
             source = self.read_owned_config(game, rel)
             # The app id alone is not enough: an older BG3 install has no DX11 bridge configured.
+            # Any value but auto counts, because the in-game Scaler menu can replace ffx_12.
             if (game.get('source') == 'Steam' and str(game.get('appid')) in DX11_STEAM_EXECUTABLES
                     and helix_settings.parse_config(source['content']).get(
-                        'Upscalers', 'Dx11Upscaler', fallback='auto').strip().lower() == 'ffx_12'):
+                        'Upscalers', 'Dx11Upscaler', fallback='auto').strip().lower() != 'auto'):
                 return dict(available=False, reason='DirectX 11 upscaling uses the Scaler FFX bridge. Frame generation is off. Check the active upscaler in the in-game Scaler menu.')
             settings_adapter = hlx_fsr_release.for_record(rec) if hlx_fsr_release.modern(rec) else helix_settings
             return dict(available=True, revision=source['sha256'],
