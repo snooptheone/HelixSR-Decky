@@ -124,7 +124,9 @@ class Helix20InstallTests(Fixtures):
         self.action('install')
         ini = self.root / 'bin/OptiScaler.ini'
         ini.write_text(ini.read_text().replace('Dx11Upscaler=ffx_12', 'Dx11Upscaler=fsr31'))
-        self.assertFalse(self.m.game_settings(self.game)['available'])
+        settings = self.m.game_settings(self.game)
+        self.assertFalse(settings['available'])
+        self.assertNotIn('Frame generation is off', settings['reason'])
 
     def test_fresh_scaler_install_rejects_missing_fg_payload_before_writes(self):
         self.scaler_game()
