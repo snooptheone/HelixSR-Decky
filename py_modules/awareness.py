@@ -11,6 +11,10 @@ from optiscaler_setup import setup_report
 
 OPTISCALER_PROXIES = ('dxgi.dll', 'winmm.dll', 'version.dll', 'dbghelp.dll',
                      'd3d12.dll', 'wininet.dll', 'winhttp.dll', 'optiscaler.asi')
+FG_CONFIG_NAMES = ('config.ini', 'user.settings', 'dx12user.settings', 'engine.ini',
+                   'gameusersettings.ini', 'optiscaler.ini')
+# The only file names awareness() reads; every other file is skipped.
+EVIDENCE_NAMES = frozenset(OPTISCALER_PROXIES + FG_CONFIG_NAMES)
 
 
 def optiscaler_proxy(path):
@@ -155,6 +159,8 @@ def awareness(game, tree, home, route, target=None):
     for d, names in tree:
         for name in names:
             lower = name.lower()
+            if lower not in EVIDENCE_NAMES:
+                continue  # Large games list hundreds of thousands of unrelated assets.
             p = d / name
             if lower == 'optiscaler.ini' and (p.is_symlink() or not p.is_file()):
                 continue
@@ -167,7 +173,7 @@ def awareness(game, tree, home, route, target=None):
                         fg.append(evidence('OptiScaler', 'FrameGen.Enabled', value[1].strip(), p))
             if optiscaler_proxy(p):
                 opti_files.append(str(p))
-            if lower in ('config.ini', 'user.settings', 'dx12user.settings', 'engine.ini', 'gameusersettings.ini', 'optiscaler.ini'):
+            if lower in FG_CONFIG_NAMES:
                 src = text(p, 256 << 10)
                 for k, value in re.findall(r'(?im)^\s*([^;#\r\n=]*(?:framegen|framegeneration|dlssg|xessfg|fginput|fgoutput|fgnvngxreplacement|fgpreset|quickflow)[^=\r\n]*)\s*=\s*([^\r\n;]+)', src):
                     source = 'OptiScaler' if lower == 'optiscaler.ini' else 'Native game'
@@ -257,11 +263,11 @@ def awareness(game, tree, home, route, target=None):
         evidence_state = 'historical log available; current runtime unverified'
     elif processes:
         evidence_state = 'game running; current HelixSR output unverified'
-    setup = setup_report(target, route, options, opti_files, game.get('scaler_proxy'))
+    setup = setup_report(target, route, options, opti_files, game.get('scaler_proxy'), dx11=game.get('dx11_scaler', False))
     configured_helix = setup['configured']
     hlx = setup.get('family') == 'hlx-fsr'
     if (not hlx or route == 'optiscaler') and setup.get('framegen_evidence') != 'not provided by this release':
-        item = evidence('HelixSR Scaler 2.1' if hlx else 'HelixSR 2.0', 'Frame generation provider', setup['framegen_evidence'],
+        item = evidence('HelixSR Scaler' if hlx else 'HelixSR 2.0', 'Frame generation provider', setup['framegen_evidence'],
                         Path(target or game['folder']) / 'OptiScaler.ini',
                         'configuration only; runtime activation unverified')
         item['enabled'] = setup.get('framegen_configured')
@@ -271,7 +277,11 @@ def awareness(game, tree, home, route, target=None):
                                configs=[str(p) for p in configs], involved=route == 'optiscaler' or configured_helix,
                                helix_configured=configured_helix, runtime=opti_runtime, setup=setup),
                 framegen=fg,
-                framegen_summary=(('HelixSR 3.2.0 has no HelixSR frame generation; ' + setup['framegen_evidence'])
+                framegen_summary=('HelixSR FG selected; switch on DLSS Frame Generation in the game. Generated-frame output unverified'
+                                  if hlx and route == 'optiscaler' and setup.get('helixsr_fg') else
+                                  ('Scaler frame generation (HelixSR FG, FSR FG or XeSS FG): ' + setup['framegen_evidence'])
+                                  if hlx and route == 'optiscaler' and setup.get('helixsr_fg_available') else
+                                  ('This HelixSR release has no HelixSR frame generation; ' + setup['framegen_evidence'])
                                   if hlx and route == 'optiscaler' else
                                   'Direct HLX FSR installs super resolution only; in-game frame generation is separate'
                                   if hlx else
