@@ -1,4 +1,4 @@
-import { ButtonItem, DropdownItem, PanelSection, PanelSectionRow, TextField,
+import { ButtonItem, DropdownItem, PanelSection, PanelSectionRow, Router, TextField,
   ToggleField, ConfirmModal, showModal, staticClasses } from "@decky/ui";
 import { callable, definePlugin, openFilePicker, toaster } from "@decky/api";
 import { ReactNode, useEffect, useRef, useState } from "react";
@@ -17,6 +17,7 @@ import { HelixSettings, HelixSettingsState } from "./HelixSettings";
 import { overlayShortcut } from "./overlayShortcut";
 import { DEFAULT_RELEASE_CHOICE, releaseChoiceExplanation, releaseChoiceForGame, releaseChoiceLabel } from "./releaseChoices";
 import { errorMessage } from "./errorMessage";
+import { viewedAppId } from "./viewedGame";
 import { proxyDll, proxyEnv, proxyNote, proxyTitle, ScalerProxy } from "./scalerProxy";
 
 declare const DeckyBackend: { callable: <A extends unknown[], R>(route: string) => (...args: A) => Promise<R>;
@@ -162,6 +163,7 @@ async function liveLaunchOptions(appid: number): Promise<string> {
 }
 
 let lastSelected = "";
+let autoPickedAppId = "";
 const selectionListeners = new Set<(id: string) => void>();
 function chooseGame(id: string) {
   if (lastSelected !== id && latestOverlayStatus?.enabled)
@@ -354,6 +356,16 @@ function Content() {
     selectionListeners.add(changed); changed(lastSelected);
     return () => { selectionListeners.delete(changed); };
   }, []);
+  useEffect(() => {
+    // Jump to the game being played or whose page is open, once per such game:
+    // the Game menu remounts this panel, and the user's choice must survive that.
+    const appid = viewedAppId(Router as Parameters<typeof viewedAppId>[0]);
+    if (!appid || appid === autoPickedAppId) return;
+    const match = data?.games.find(g => g.appid === appid);
+    if (!match) return;
+    autoPickedAppId = appid;
+    if (match.id !== selectedRef.current) chooseGame(match.id);
+  }, [data?.games]);
   useEffect(() => {
     folderListeners.add(setFolders); setFolders(pendingFolders);
     return () => { folderListeners.delete(setFolders); };

@@ -4,7 +4,7 @@
   "description": "HelixSR manager for Decky Loader",
   "type": "module",
   "license": "MIT",
-  "scripts": {"build": "rollup -c", "typecheck": "tsc --noEmit", "test:frontend": "node --experimental-strip-types --test tests/test_frontend.mjs tests/test_install_session.mjs tests/test_install_flow.mjs tests/test_launch_details.mjs tests/test_executable_session.mjs tests/test_library_read.mjs tests/test_game_details_read.mjs"},
+  "scripts": {"build": "rollup -c", "typecheck": "tsc --noEmit", "test:frontend": "node --experimental-strip-types --test tests/test_frontend.mjs tests/test_install_session.mjs tests/test_install_flow.mjs tests/test_launch_details.mjs tests/test_executable_session.mjs tests/test_library_read.mjs tests/test_game_details_read.mjs tests/test_viewed_game.mjs"},
   "devDependencies": {
     "@decky/ui": "4.11.0",
     "@rollup/plugin-replace": "5.0.7", "@rollup/plugin-typescript": "11.1.6",

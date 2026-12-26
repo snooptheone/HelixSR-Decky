@@ -59,6 +59,7 @@ function harness(overrides = {}) {
   const ui = Object.fromEntries(["ButtonItem", "DropdownItem", "PanelSection", "PanelSectionRow",
     "TextField", "ToggleField", "ConfirmModal"].map(name => [name, name]));
   ui.staticClasses = {};
+  ui.Router = overrides.router;
   ui.showModal = (element, _window, options) => { modal = { element, options }; };
   const mocks = { "@decky/ui": ui, react: { useState, useRef, useEffect },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
@@ -1163,4 +1164,42 @@ test("a native HLX install switches to Scaler in one reviewed step and keeps its
   await running.ready();
   const blocked = running.walk(running.render(), n => n.type === "ButtonItem" && running.text(n) === "Switch this game to Scaler")[0];
   assert.equal(blocked.props.disabled, true, "a running game cannot switch");
+});
+
+function viewedGameHarness() {
+  const other = { id: "other", name: "Other", folder: "/games/Other", source: "Steam", appid: "2",
+    compatibility: "candidate", reasons: [], route: "direct", inputs: [], framegen: [] };
+  const router = { MainRunningApp: { appid: "2" } };
+  const h = harness({ router,
+    library: () => ({ games: [{ ...h.game, appid: "1" }, other], warnings: [], release: { version: "1.8.1" },
+      license_accepted: false, jobs: [] }),
+    game_details: id => id === "other" ? { ...h.game, ...other } : h.game });
+  h.router = router;
+  h.picker = () => h.walk(h.render(), n => n.type === "DropdownItem" && n.props.label === "Game")[0];
+  h.open = async () => { h.mount(); for (let i = 0; i < 4; i++) { await flush(); h.render(); } };
+  return h;
+}
+
+test("the first panel open jumps to the running game", async () => {
+  const h = viewedGameHarness();
+  await h.open();
+  assert.equal(h.picker().props.selectedOption, "other");
+});
+
+test("a game picked in the menu survives the panel remount", async () => {
+  const h = viewedGameHarness();
+  await h.open();
+  h.picker().props.onChange({ data: h.game.id });
+  h.unmount();
+  await h.open();
+  assert.equal(h.picker().props.selectedOption, h.game.id);
+});
+
+test("viewing another game later jumps again", async () => {
+  const h = viewedGameHarness();
+  await h.open();
+  h.router.MainRunningApp.appid = "1";
+  h.unmount();
+  await h.open();
+  assert.equal(h.picker().props.selectedOption, h.game.id);
 });
