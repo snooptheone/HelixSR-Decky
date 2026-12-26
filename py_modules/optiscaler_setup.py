@@ -9,7 +9,7 @@ import shlex
 
 
 GUIDE = 'https://github.com/snooptheone/HelixSR-Decky/blob/main/OPTISCALER_GUIDE.md'
-KEYS = ('Dx12Upscaler', 'FfxDx12Path', 'FfxDx12SRPath', 'EnableDlssInputs',
+KEYS = ('Dx11Upscaler', 'Dx12Upscaler', 'FfxDx12Path', 'FfxDx12SRPath', 'EnableDlssInputs',
         'NvapiPath', 'OverrideNvapiDll', 'UseFakenvapi', 'Dxgi', 'ShortcutKey',
         'FGInput', 'FGNvngxReplacement')
 
@@ -155,7 +155,7 @@ def remap_required(required, name):
     return tuple(name if item == 'dxgi.dll' else item for item in required)
 
 
-def setup_report(target, route, options, proxy_files=(), proxy=None):
+def setup_report(target, route, options, proxy_files=(), proxy=None, dx11=False):
     proxy_file, proxy_dll, proxy_env = proxy_names(proxy)
     directory = Path(target) if target else None
     if directory and (directory.is_file() or directory.suffix.lower() == '.dll'):
@@ -175,8 +175,8 @@ def setup_report(target, route, options, proxy_files=(), proxy=None):
             if not marker.is_symlink() and marker.stat().st_size <= 4096:
                 record = json.loads(marker.read_text())
                 installed = record.get('helixsr')
-                if installed in ('3.2.0', '3.3.0') and (record.get('variant') or {}).get('id') == 'hlx-fsr4-1-2':
-                    return _hlx_report(directory, route, options, values, error, installed, proxy)
+                if installed in ('3.2.0', '3.3.0', '3.4.1') and (record.get('variant') or {}).get('id') == 'hlx-fsr4-1-2':
+                    return _hlx_report(directory, route, options, values, error, installed, proxy, dx11)
                 modern = installed in ('1.9.3', '2.0.0')
                 modern20 = installed == '2.0.0'
         except (OSError, ValueError, AttributeError):
@@ -186,7 +186,8 @@ def setup_report(target, route, options, proxy_files=(), proxy=None):
         required = tuple(dest for _, dest in scaler_pairs())
         paths_match = (directory / 'HelixSR-fsrfg/amd_fidelityfx_dx12.dll').is_file()
         configured = (route == 'optiscaler'
-                      and values.get('Dx12Upscaler', '').lower() in ('auto', 'ffx')
+                      and (values.get('Dx11Upscaler', '').lower() == 'ffx_12' if dx11 else
+                           values.get('Dx12Upscaler', '').lower() in ('auto', 'ffx'))
                       and paths_match and not error)
     elif modern:
         from modern_release import scaler_pairs
@@ -226,7 +227,8 @@ def setup_report(target, route, options, proxy_files=(), proxy=None):
             checks.append('An existing nvapi64.dll may affect DLSS input. It is not replaced; review OptiScaler.log and NvapiPath.')
         if values.get('NvapiPath', 'auto').lower() != 'auto':
             checks.append('Custom NvapiPath is configured. Verify it points to your intended per-game NVAPI provider.')
-        checks.append(('Run the game in DX12. Select an upscaler supported by the game. Open HelixSR Scaler using ' + shortcut + '; auto selects the embedded HelixSR FidelityFX backend.' if modern20 else
+        checks.append(('Launch in DirectX 11, select DLSS and open the Scaler menu using ' + shortcut + ' to check the upscaler.' if dx11 else
+                       'Run the game in DX12. Select an upscaler supported by the game. Open HelixSR Scaler using ' + shortcut + '; auto selects the embedded HelixSR FidelityFX backend.' if modern20 else
                        'Run the game in DX12. Select DLSS (or a supported FSR/XeSS input). Open HelixSR Scaler using ' + shortcut + '; HelixSR uses the DLSS backend.' if modern else
                        'Run the game in DX12. Open OptiScaler using ' + shortcut + '. Select Upscaling → Upscalers → FFX: FSR HelixSR (3.1.5).'))
         checks.append('If DLSS is unavailable, use a supported FSR or XeSS input if the game offers one. Input name alone does not identify the output backend. Otherwise collect a fresh OptiScaler.log.')
@@ -251,9 +253,9 @@ def setup_report(target, route, options, proxy_files=(), proxy=None):
                                    'not selected; runtime unknown' if modern20 else 'not provided by this release'))
 
 
-def _hlx_report(directory, route, options, values, error, version='3.2.0', proxy=None):
+def _hlx_report(directory, route, options, values, error, version='3.2.0', proxy=None, dx11=False):
     """Report the configured SR and FG providers without promising runtime success."""
-    from hlx_fsr_release import FULL_NAME, RELEASES
+    from hlx_fsr_release import FG_NAME, FULL_NAME, RELEASES
     release = RELEASES[version]
     scaler_pairs = release.scaler_pairs
     direct = route == 'direct'
@@ -271,30 +273,35 @@ def _hlx_report(directory, route, options, values, error, version='3.2.0', proxy
         checks.append('Select AMD FSR in the DX12 game. Check a fresh HLX_FSR.log, or an existing OptiScaler.log, beside the DLL the game loaded '
                       '(some games load a copy from a folder such as _storage_) for the active HLX runtime or fallback to the original AMD provider.')
         configured, paths_match = False, not missing
-        fg = None
+        fg = helixsr_fg = None
         backend = 'Native FSR 3.1 input'
     else:
         paths_match = (all(values.get(k, 'auto').lower() == 'auto' for k in ('OptiDllPath', 'FfxDx12Path', 'FfxDx12SRPath'))
                        and all((directory / 'OptiScaler' / dll).is_file() for dll in (upscaler, amd)))
-        output = values.get('Dx12Upscaler', '').lower()
-        backend = ({'0': 'HLX FSR 4 (FSR 4.1.2)', '1': 'AMD FSR (native)'}.get(values.get('UpscalerIndex')) if output == 'ffx' and paths_match
-                   else FULL_NAME if release.FULL and output == FULL_NAME.lower() and paths_match else None)
+        output = values.get('Dx11Upscaler' if dx11 else 'Dx12Upscaler', '').lower()
+        backend = ({'0': 'HLX FSR 4 (FSR 4.1.2)', '1': 'AMD FSR (native)'}.get(values.get('UpscalerIndex')) if output == ('ffx_12' if dx11 else 'ffx') and paths_match
+                   else FULL_NAME if not dx11 and release.FULL and output == FULL_NAME.lower() and paths_match else None)
         configured = bool(backend and not missing and not error)
         backend = backend or 'Custom or unknown Scaler output'
-        checks.append(f'Configured output: {backend}. Select a supported DLSS, FSR or XeSS input in the DX12 game. Check a fresh log to identify the active provider: '
+        checks.append(f'Configured output: {backend}. Select a supported DLSS, FSR or XeSS input in the {"DX11" if dx11 else "DX12"} game. Check a fresh log to identify the active provider: '
                       'HLX writes OptiScaler/HLX_FSR.log, or OptiScaler.log when OptiScaler file logging is on (LogToFile=true; also set LogLevel=2, '
                       'because the default Trace level grows too fast for the status monitor). Turn file logging off for benchmarks.')
         if launch != 'correct':
             checks.append(launch_check(launch, proxy_dll, proxy_env))
         if error:
             checks.append(error)
-        fg = None if error else (values.get('FGInput', '').lower() == 'upscaler'
-                                 and values.get('FGOutput', '').lower() in ('fsrfg', 'xefg')
-                                 and values.get('FrameGenEnabled', 'auto').lower() not in ('false', 'off', '0'))
-        checks.append('Scaler frame generation is a separate setting. Keep in-game FG off when testing Scaler FSR FG or XeSS FG.')
+        enabled = values.get('FrameGenEnabled', 'auto').lower() not in ('false', 'off', '0')
+        helixsr_fg = (release.FG and enabled and values.get('FGInput', '').lower() == 'nvngxfg'
+                      and values.get('FGNvngxReplacement', '').lower() == FG_NAME.lower())
+        fg = None if error else helixsr_fg or (values.get('FGInput', '').lower() == 'upscaler'
+                                               and values.get('FGOutput', '').lower() in ('fsrfg', 'xefg') and enabled)
+        checks.append('HelixSR FG runs through the game\'s DLSS Frame Generation: switch it on in the game. Check a fresh '
+                      'helixsr_fg.log or OptiScaler.log for generated frames.' if helixsr_fg else
+                      'Scaler frame generation is a separate setting. Keep in-game FG off when testing Scaler FSR FG or XeSS FG.')
     if missing:
         checks.append('Missing setup files: ' + ', '.join(missing))
     return dict(family='hlx-fsr', configured=configured, backend=backend, provider_paths_match=paths_match, override=launch,
+                helixsr_fg_available=release.FG and not direct, helixsr_fg=bool(helixsr_fg and not error),
                 overlay_shortcut=shortcut, settings=values, missing=missing, checks=checks, guide=GUIDE,
                 framegen_configured=fg, framegen_evidence=('game controls frame generation' if direct else
                     'configuration unavailable; state unknown' if fg is None else

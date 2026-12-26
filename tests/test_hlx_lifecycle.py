@@ -1,6 +1,7 @@
 """End-to-end file transactions for each reviewed HLX release.
 
-Set HELIXSR_VERIFIED_ZIP (3.2.0) or HELIXSR_VERIFIED_ZIP_330 (3.3.0) to run against the actual archive.
+Set HELIXSR_VERIFIED_ZIP (3.2.0), HELIXSR_VERIFIED_ZIP_330 (3.3.0) or HELIXSR_VERIFIED_ZIP_341 (3.4.1)
+to run against the actual archive.
 """
 import contextlib
 import hashlib
@@ -17,10 +18,46 @@ from test_backend import Fixtures, pe, write
 import manager
 import hlx_fsr_release as hlx
 import model_variants
+from optiscaler_setup import parse_config
 import test_helix20_install
 
-ZIP_ENV = {'3.2.0': 'HELIXSR_VERIFIED_ZIP', '3.3.0': 'HELIXSR_VERIFIED_ZIP_330'}
-TEMPLATE = b'[Upscalers]\nDx12Upscaler=auto\n[FSR]\nUpscalerIndex=auto\n[Libraries]\nFfxDx12Path=auto\nFfxDx12SRPath=auto\n[FrameGen]\nEnabled=false\nFGInput=auto\nFGOutput=auto\nFGNvngxReplacement=auto\n'
+ZIP_ENV = {'3.2.0': 'HELIXSR_VERIFIED_ZIP', '3.3.0': 'HELIXSR_VERIFIED_ZIP_330', '3.4.1': 'HELIXSR_VERIFIED_ZIP_341'}
+TEMPLATE = b'[Upscalers]\nDx12Upscaler=auto\nDx11Upscaler=auto\n[FSR]\nUpscalerIndex=auto\n[Libraries]\nFfxDx12Path=auto\nFfxDx12SRPath=auto\n[FrameGen]\nEnabled=false\nFGInput=auto\nFGOutput=auto\nFGNvngxReplacement=auto\n'
+
+
+class DownloadRetryTests(Fixtures):
+    def download(self, responses):
+        archive = self.base / 'release.zip'
+        release = dict(url='https://example.org/fixture.zip', size=4, sha256=hashlib.sha256(b'good').hexdigest(),
+                       metadata_source='reviewed-release')
+        with patch('manager.urllib.request.urlopen', side_effect=responses) as fetch:
+            self.m._download_archive(release, archive, {})
+        self.assertEqual(archive.read_bytes(), b'good')
+        return fetch.call_count
+
+    def test_interrupted_read_checks_received_bytes(self):
+        class Interrupted(io.BytesIO):
+            def read(self, length):
+                if self.tell():
+                    raise manager.http.client.IncompleteRead(b'')
+                return super().read(length)
+
+        self.assertEqual(self.download([Interrupted(b'g'), io.BytesIO(b'good')]), 2)
+        self.assertEqual(self.download([Interrupted(b'good')]), 1)
+
+    def test_cancel_at_short_eof_skips_retry(self):
+        cancel = self.m.cancel
+
+        class Cancelled(io.BytesIO):
+            def read(self, length):
+                cancel.set()
+                return b''
+        with self.assertRaisesRegex(ValueError, 'Cancelled'):
+            self.download([Cancelled()])
+
+    def test_oversized_stream_skips_retry(self):
+        with self.assertRaisesRegex(ValueError, 'exceeds advertised size.*Plugin updates'):
+            self.download([io.BytesIO(b'oversized')])
 
 
 class LifecycleTests(Fixtures):
@@ -126,7 +163,7 @@ class LifecycleTests(Fixtures):
 
     def test_reject_conflicts_incompatible_models_and_changed_archive_before_game_writes(self):
         review = lambda: self.m.preview_latest(self.game['id'], variant_id=hlx.VARIANT_ID, release_choice=self.CHOICE)
-        with self.assertRaisesRegex(ValueError, 'needs the reviewed HelixSR 3.3.0'):
+        with self.assertRaisesRegex(ValueError, 'needs the reviewed HelixSR ' + hlx.LATEST.MODERN_VERSION):
             self.m.preview_latest(self.game['id'], release_choice=self.CHOICE)
         fallback = self.native.with_name('amd_fidelityfx_upscaler_dx12.amd.dll')
         fallback.write_bytes(b'unmanaged')
@@ -136,12 +173,13 @@ class LifecycleTests(Fixtures):
         fallback.unlink()
         token = review()['token']
         self.m.accept_license(True, token)
-        with patch('manager.urllib.request.urlopen', return_value=io.BytesIO(b'replaced zip')):
+        with patch('manager.urllib.request.urlopen', side_effect=lambda *a, **kw: io.BytesIO(b'short')) as fetch:
             job = self.m.execute_latest(token)
             self.m.worker.join(10)
         self.assertEqual(self.m.jobs[job['id']]['state'], 'failed')
-        self.assertIn('size mismatch', self.m.jobs[job['id']]['message'])
-        self.assertIn('Update HelixSR Decky', self.m.jobs[job['id']]['message'])
+        self.assertEqual(fetch.call_count, 2)
+        self.assertIn('incomplete after two attempts', self.m.jobs[job['id']]['message'])
+        self.assertIn('Plugin updates', self.m.jobs[job['id']]['message'])
         self.assertEqual(self.native.read_bytes(), self.original)
         self.assertFalse(self.m.record(self.game))
         self.assertFalse(self.m.cfg.get('variant_packages_v1'))
@@ -153,6 +191,29 @@ class Lifecycle330Tests(LifecycleTests):
     CHOICE = 'reviewed-3.3.0'
     FULL = 'OptiScaler/custom/HLX FSR 4 Full/ffx/amd_fidelityfx_upscaler_dx12.dll'
 
+    def test_short_download_restarts_and_installs_verified_archive(self):
+        wire = self.wire(self.R)
+        with patch('manager.urllib.request.urlopen', side_effect=[io.BytesIO(b'short'), io.BytesIO(wire)]) as fetch:
+            self.install(transport=False)
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_full_length_wrong_digest_fails_without_retry(self):
+        wire = self.wire(self.R)
+        damaged = io.BytesIO(wire)
+        damaged.write(b'BAD')
+        damaged.seek(0)
+        with patch('manager.urllib.request.urlopen', return_value=damaged) as fetch:
+            token = self.m.preview_latest(self.game['id'], variant_id=hlx.VARIANT_ID, release_choice=self.CHOICE)['token']
+            self.m.accept_license(True, token)
+            job = self.m.execute_latest(token)
+            self.m.worker.join(60)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(self.m.jobs[job['id']]['state'], 'failed')
+        self.assertIn('SHA256 mismatch', self.m.jobs[job['id']]['message'])
+        self.assertIn('Plugin updates', self.m.jobs[job['id']]['message'])
+        self.assertEqual(self.native.read_bytes(), self.original)
+        self.assertFalse(self.m.record(self.game))
+
     def test_scaler_full_upscaler_is_installed_selectable_and_survives_disable(self):
         self.m.set_installation_route(self.game['id'], 'optiscaler')
         self.install()
@@ -160,7 +221,7 @@ class Lifecycle330Tests(LifecycleTests):
         self.assertEqual(manager.sha(full), self.R.PINS[hlx.FULL_DIR + 'amd_fidelityfx_upscaler_dx12.dll'][1])
         self.assertTrue((full.parent / 'hlx_fsr4.ini').is_file())
         state = self.m.game_settings(self.game)
-        self.assertEqual((state['upscaler'], state['full_available'], state['release']), ('hlx-fsr', True, '3.3.0'))
+        self.assertEqual((state['upscaler'], state['full_available'], state['release']), ('hlx-fsr', True, self.R.MODERN_VERSION))
         self.m.set_game_settings(self.game['id'], {'upscaler': 'hlx-fsr-full'}, state['revision'])
         self.assertIn('Dx12Upscaler=HLX FSR 4 Full', (self.root / 'OptiScaler.ini').read_text())
         self.assertEqual(self.m.game_settings(self.game)['upscaler'], 'hlx-fsr-full')
@@ -226,7 +287,7 @@ class Lifecycle330Tests(LifecycleTests):
         self.assertEqual(self.native.read_bytes(), self.original)
 
     def run_hlx_job(self):
-        """Press Install or Update with HLX FSR 4 and HelixSR 3.3.0 selected; return the finished job."""
+        """Press Install or Update with HLX FSR 4 and this class's HelixSR release selected; return the finished job."""
         with self.archive_transport():
             review = self.m.preview_latest(self.game['id'], variant_id=hlx.VARIANT_ID, release_choice=self.CHOICE)
             self.m.accept_license(True, review['token'])
@@ -245,7 +306,7 @@ class Lifecycle330Tests(LifecycleTests):
         model_e_only = test_helix20_install.helix20_release.OUTPUT_DLL
         self.assertTrue((self.root / model_e_only).is_file())
         state = self.m.game_settings(self.game)
-        # HelixSR 3.3.0 has no HelixSR FG: the review names the setting to change instead of failing later.
+        # HelixSR 2.0's FG does not carry over to HLX: the review names the setting to change instead of failing later.
         with self.assertRaisesRegex(ValueError, 'Select Off, FSR or XeSS FG'):
             self.m.preview_latest(self.game['id'], variant_id=hlx.VARIANT_ID, release_choice=self.CHOICE)
         self.m.set_game_settings(self.game['id'], {'provider': 'off'}, state['revision'])
@@ -253,7 +314,7 @@ class Lifecycle330Tests(LifecycleTests):
         job = self.run_hlx_job()
         self.assertEqual(job['state'], 'completed', job['message'])
         data = self.m.assess(self.game)
-        self.assertEqual((data['installed_variant'], data['installed_version']), (hlx.VARIANT_ID, '3.3.0'))
+        self.assertEqual((data['installed_variant'], data['installed_version']), (hlx.VARIANT_ID, self.R.MODERN_VERSION))
         self.assertEqual(data['installed_model'], 'HLX FSR 4 (FSR 4.1.2 Lite)')
         self.assertFalse((self.root / model_e_only).exists(), 'Model E files are retired by the update')
         expected = {dest for _, dest in self.R.scaler_pairs()} | {'OptiScaler.ini', 'HelixSR/helixsr-install.json',
@@ -267,11 +328,13 @@ class Lifecycle330Tests(LifecycleTests):
         job = self.run_hlx_job()
         self.assertEqual(job['state'], 'completed', job['message'])
         data = self.m.assess(self.game)
-        self.assertEqual((data['installed_variant'], data['installed_version']), (hlx.VARIANT_ID, '3.3.0'))
+        self.assertEqual((data['installed_variant'], data['installed_version']), (hlx.VARIANT_ID, self.R.MODERN_VERSION))
         self.assertEqual(manager.sha(self.root / 'OptiScaler/amd_fidelityfx_upscaler_dx12.dll'), self.R.OUTPUT_SHA256)
 
     def test_install_from_replaced_20261111_build_stays_recognized_and_updates(self):
         """0.1.44 installed 3.3.0's 2026-11-11 build; upstream replaced it in place on 2026-11-12."""
+        if self.R is not hlx.V330:
+            self.skipTest('3.3.0 build history only')
         rec = self.install()
         old_recipe = next(iter(hlx.V330.REPLACED_RECIPES))
         rec['variant'] = dict(rec['variant'], recipe_sha256=old_recipe)
@@ -308,3 +371,82 @@ class Lifecycle330Tests(LifecycleTests):
     def test_split_dll_game_keeps_the_direct_route(self):
         data = self.m.assess(self.game)
         self.assertEqual((data['route'], data['hlx_direct_supported'], data['hlx_scaler_reason']), ('direct', True, None))
+
+
+
+class Lifecycle341Tests(Lifecycle330Tests):
+    """HelixSR 3.4.1: every 3.3.0 transaction, plus HelixSR FG and Streamline installed with Scaler."""
+    R = hlx.V341
+    CHOICE = 'reviewed-3.4.1'
+    FG = 'OptiScaler/custom/HelixSR-FG/dlssg/nvngx_dlssg.dll'
+    INTERPOSER = 'OptiScaler/streamline/sl.interposer.dll'
+
+    def test_god_of_war_dx11_scaler_lifecycle(self):
+        self.native.unlink()
+        self.game.update(source='Steam', appid='1593500', name='God of War')
+        write(self.root / 'GoW.exe', pe())
+        write(self.root / 'nvngx_dlss.dll', pe())
+        data = self.m.assess(self.game)
+        self.assertTrue(data['dx11_scaler'])
+        self.assertFalse(data['dx12_confirmation_needed'])
+        self.assertEqual(data['selected_executable'], 'GoW.exe')
+        self.install()
+        ini = self.root / 'OptiScaler.ini'
+        config = parse_config(ini.read_text())
+        self.assertEqual(config.get('Upscalers', 'Dx11Upscaler'), 'ffx_12')
+        self.assertEqual(config.get('FSR', 'UpscalerIndex'), '0')
+        self.assertEqual(config.get('FrameGen', 'FGInput'), 'nofg')
+        self.act('disable')
+        self.act('enable')
+        self.assertEqual(parse_config(ini.read_text()).get('Upscalers', 'Dx11Upscaler'), 'ffx_12')
+        self.act('remove')
+        self.assertFalse(ini.exists())
+        self.assertTrue((self.root / 'GoW.exe').is_file())
+
+    def test_scaler_helixsr_fg_is_installed_selectable_and_survives_disable(self):
+        self.m.set_installation_route(self.game['id'], 'optiscaler')
+        self.install()
+        for rel in (self.FG, self.INTERPOSER, 'OptiScaler/custom/HelixSR-FG/dlssg/helixsr.ini'):
+            self.assertEqual(manager.sha(self.root / rel), self.R.PINS[hlx.SCALER_DIR + rel][1], rel)
+        state = self.m.game_settings(self.game)
+        self.assertEqual((state['provider'], state['fg_available']), ('off', True))
+        self.m.set_game_settings(self.game['id'], {'provider': 'helixsr', 'multiplier': 4}, state['revision'])
+        ini = parse_config((self.root / 'OptiScaler.ini').read_text())
+        self.assertEqual((ini['FrameGen']['FGInput'], ini['FrameGen']['FGNvngxReplacement'],
+                          ini['DLSSG']['OverrideInterpolationCount']), ('nvngxfg', 'HelixSR-FG', '3'))
+        state = self.m.game_settings(self.game)
+        self.assertEqual((state['provider'], state['multiplier']), ('helixsr', 4))
+        data = self.m.assess(self.game)
+        setup = data['optiscaler']['setup']
+        self.assertTrue(setup['helixsr_fg'] and setup['framegen_configured'])
+        self.assertIn('HelixSR FG selected', data['framegen_summary'])
+        self.act('disable')
+        self.assertFalse((self.root / self.FG).exists())
+        self.act('enable')
+        self.assertTrue((self.root / self.FG).exists())
+        self.assertEqual(self.m.game_settings(self.game)['provider'], 'helixsr')
+        self.act('remove')
+        self.assertEqual([f for f in (self.root / 'OptiScaler').rglob('*') if not f.is_dir()], [])
+        self.assertFalse((self.root / 'OptiScaler.ini').exists())
+        self.assertEqual(self.native.read_bytes(), self.original)
+
+    def test_scaler_update_from_330_keeps_settings_and_adds_helixsr_fg(self):
+        self.m.set_installation_route(self.game['id'], 'optiscaler')
+        with self.archive_transport(hlx.V330, hlx.V341):
+            self.install(hlx.V330, 'reviewed-3.3.0', transport=False)
+            before = self.m.game_settings(self.game)
+            self.assertFalse(before['fg_available'])
+            self.m.set_game_settings(self.game['id'], {'upscaler': 'hlx-fsr-full', 'provider': 'xess', 'multiplier': 3},
+                                     before['revision'])
+            self.assertFalse((self.root / self.FG).exists())
+            self.install(hlx.V341, 'reviewed-3.4.1', transport=False)
+        after = self.m.game_settings(self.game)
+        self.assertEqual((after['upscaler'], after['provider'], after['multiplier'], after['fg_available'], after['release']),
+                         ('hlx-fsr-full', 'xess', 3, True, '3.4.1'))
+        self.assertEqual(manager.sha(self.root / self.FG), self.R.PINS[hlx.SCALER_DIR + self.FG][1])
+        self.assertEqual(manager.sha(self.root / 'OptiScaler/amd_fidelityfx_upscaler_dx12.dll'), hlx.V341.OUTPUT_SHA256)
+        self.m.set_game_settings(self.game['id'], {'provider': 'helixsr', 'multiplier': 0}, after['revision'])
+        self.assertEqual(self.m.game_settings(self.game)['provider'], 'helixsr')
+        self.act('remove')
+        self.assertEqual([f for f in (self.root / 'OptiScaler').rglob('*') if not f.is_dir()], [])
+        self.assertEqual(self.native.read_bytes(), self.original)
