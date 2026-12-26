@@ -938,7 +938,7 @@ class Manager:
             if (game.get('source') == 'Steam' and str(game.get('appid')) in DX11_STEAM_EXECUTABLES
                     and helix_settings.parse_config(source['content']).get(
                         'Upscalers', 'Dx11Upscaler', fallback='auto').strip().lower() != 'auto'):
-                return dict(available=False, reason='DirectX 11 upscaling uses the Scaler FFX bridge. Check the active upscaler in the in-game Scaler menu.')
+                return dict(available=False, reason='DirectX 11 settings are managed in the in-game Scaler menu.')
             settings_adapter = hlx_fsr_release.for_record(rec) if hlx_fsr_release.modern(rec) else helix_settings
             return dict(available=True, revision=source['sha256'],
                         **settings_adapter.read_settings(source['content']))

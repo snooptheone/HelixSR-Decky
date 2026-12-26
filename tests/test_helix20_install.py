@@ -114,7 +114,7 @@ class Helix20InstallTests(Fixtures):
         self.old_bg3_install('bin/bg3_dx11.exe')
         self.assertTrue(self.m.game_settings(self.game)['available'])
         self.action('update')
-        self.assertIn('Scaler FFX bridge', self.m.game_settings(self.game)['reason'])
+        self.assertIn('managed in the in-game Scaler menu', self.m.game_settings(self.game)['reason'])
 
     def test_bg3_dx11_settings_stay_closed_after_in_game_upscaler_change(self):
         self.scaler_game()
@@ -126,7 +126,7 @@ class Helix20InstallTests(Fixtures):
         ini.write_text(ini.read_text().replace('Dx11Upscaler=ffx_12', 'Dx11Upscaler=fsr31'))
         settings = self.m.game_settings(self.game)
         self.assertFalse(settings['available'])
-        self.assertNotIn('Frame generation is off', settings['reason'])
+        self.assertEqual(settings['reason'], 'DirectX 11 settings are managed in the in-game Scaler menu.')
 
     def test_fresh_scaler_install_rejects_missing_fg_payload_before_writes(self):
         self.scaler_game()
