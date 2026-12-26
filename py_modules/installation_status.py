@@ -53,6 +53,8 @@ def _steam_build_steps(game):
 def _issue(reason, game=None):
     """Classify a manager diagnostic without altering its original wording."""
     lower = reason.lower()
+    if lower.startswith('this installation was not set up for directx 11'):
+        return ('unsupported_renderer', 'Reinstall for DirectX 11', [reason])
     if lower.startswith('directx 11 scaler requires'):
         return ('unsupported_renderer', 'DX11 game executable or input missing', [reason])
     if 'uses directx 11 only' in lower:

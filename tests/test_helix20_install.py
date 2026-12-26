@@ -91,6 +91,31 @@ class Helix20InstallTests(Fixtures):
         self.action('remove')
         self.assertFalse((self.root / 'bin/dxgi.dll').exists())
 
+    def old_bg3_install(self, executable):
+        """An install made before DX11 support, when BG3 took the DX12 route."""
+        self.scaler_game()
+        self.game.update(source='Steam', appid='1086940')
+        write(self.root / 'bin/bg3.exe', pe() + b'larger Vulkan executable' * 1000)
+        write(self.root / 'bin/bg3_dx11.exe', pe())
+        self.modern20_package()
+        with patch.object(manager, 'DX11_STEAM_EXECUTABLES', {}):
+            token = self.m.preview(self.game['id'], 'install', dx12_confirmed=True, executable=executable)['token']
+            self.m.execute(token)
+
+    def test_old_bg3_vulkan_install_asks_for_reinstall(self):
+        self.old_bg3_install('bin/bg3.exe')
+        data = self.m.assess(self.game)
+        self.assertIn('Remove HelixSR, then install again', ' '.join(data['reasons']))
+        issue = manager.installation_status(data)['issues'][0]
+        self.assertEqual(issue['title'], 'Reinstall for DirectX 11')
+        self.assertTrue(self.m.action_compatible(data, 'remove'))
+
+    def test_old_bg3_dx11_install_is_not_reported_as_bridged_until_update(self):
+        self.old_bg3_install('bin/bg3_dx11.exe')
+        self.assertTrue(self.m.game_settings(self.game)['available'])
+        self.action('update')
+        self.assertIn('Scaler FFX bridge', self.m.game_settings(self.game)['reason'])
+
     def test_fresh_scaler_install_rejects_missing_fg_payload_before_writes(self):
         self.scaler_game()
         self.modern20_package('HelixSR-fsrfg/helixsr-fg/hxfg_data.bin')

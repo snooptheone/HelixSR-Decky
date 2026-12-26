@@ -669,7 +669,10 @@ class Manager:
         reasons, blocked = [], []
         dx11_scaler = bool(dx11_exe and main == dx11_exe and route == 'optiscaler' and inputs)
         renderer_unsupported = bool(dx11_path and not dx11_scaler)
-        if renderer_unsupported:
+        if renderer_unsupported and rec and dx11_exe and inputs:
+            reasons.append('This installation was not set up for DirectX 11. Remove HelixSR, then install again '
+                           f'to use {dx11_path}.')
+        elif renderer_unsupported:
             reasons.append(f'DirectX 11 Scaler requires {dx11_path} (x64 Windows) and a detected upscaling input. '
                            + DX11_RELEASE_GUIDANCE)
         if platform.machine().lower() not in ('x86_64', 'amd64'):
@@ -923,9 +926,6 @@ class Manager:
 
     def game_settings(self, game, rec=None):
         rec = self.record(game) if rec is None else rec
-        if (rec.get('enabled') and rec.get('route') == 'optiscaler' and game.get('source') == 'Steam'
-                and str(game.get('appid')) in DX11_STEAM_EXECUTABLES):
-            return dict(available=False, reason='DirectX 11 upscaling uses the Scaler FFX bridge. Frame generation is off. Check the active upscaler in the in-game Scaler menu.')
         if not (rec.get('enabled') and (helix20_release.modern(rec) or hlx_fsr_release.modern(rec)) and rec.get('route') == 'optiscaler'):
             return dict(available=False, reason='Install and enable HelixSR 2.0 (Model E) or 3.2 (HLX FSR 4) with Scaler to edit provider settings.')
         try:
@@ -933,6 +933,11 @@ class Manager:
             if rel not in self.mutable_config_paths(game, rec):
                 raise ValueError('Settings file is not owned by this installation')
             source = self.read_owned_config(game, rel)
+            # The app id alone is not enough: an older BG3 install has no DX11 bridge configured.
+            if (game.get('source') == 'Steam' and str(game.get('appid')) in DX11_STEAM_EXECUTABLES
+                    and helix_settings.parse_config(source['content']).get(
+                        'Upscalers', 'Dx11Upscaler', fallback='auto').strip().lower() == 'ffx_12'):
+                return dict(available=False, reason='DirectX 11 upscaling uses the Scaler FFX bridge. Frame generation is off. Check the active upscaler in the in-game Scaler menu.')
             settings_adapter = hlx_fsr_release.for_record(rec) if hlx_fsr_release.modern(rec) else helix_settings
             return dict(available=True, revision=source['sha256'],
                         **settings_adapter.read_settings(source['content']))
