@@ -22,7 +22,7 @@ import platform
 from email.utils import parsedate_to_datetime
 from library import discover, discover_launcher, safe_root, scan_tree, text
 from discovery_records import normalize_imports
-from awareness import awareness, active_processes, text_tail, optiscaler_proxy
+from awareness import OPTISCALER_PROXIES, awareness, active_processes, text_tail, optiscaler_proxy
 from game_guidance import setup_guidance
 from operation_lock import operation_lock, game_locked
 from host_environment import host_environment
@@ -36,7 +36,7 @@ from build_tools import BUILD_IDLE_SECONDS, BUILD_LIMIT_SECONDS, BUILD_MESSAGE, 
 from pe_info import pe_info
 from release_metadata import (API, REPO, RELEASE_POLICY, check_update, github_pause, load_release,
                               validate_release, version)
-from fileops import _confirmed_executable_sha, atomic_json, checked_path, confirmed_executable_sha, durable_copy, durable_directory, https_context, load_json, safe_extract, sha, sync_directory
+from fileops import _confirmed_executable_sha, atomic_json, checked_path, confirmed_executable_sha, durable_copy, durable_directory, https_context, load_json, safe_extract, sha, sync_directory, sync_file
 
 def release_adapter(record):
     if hlx_fsr_release.modern(record):
@@ -73,6 +73,8 @@ PACKAGE_FILES = NETWORK + (DLL, 'optiscaler/OptiScaler.dll',
                            'amd-fsr/amd_fidelityfx_upscaler_dx12.dll')
 INPUTS = {'nvngx_dlss.dll': 'DLSS', 'libxess.dll': 'XeSS',
           'ffx_fsr2_api_x64.dll': 'FSR 2', 'ffx_fsr2_api_dx12_x64.dll': 'FSR 2'}
+# Every file name assess() looks at, besides executables and anti-cheat names.
+ASSESSED_NAMES = frozenset(INPUTS) | {'amd_fidelityfx_upscaler_dx12.dll', DLL} | frozenset(OPTISCALER_PROXIES)
 ANTI = ('easyanticheat', 'battleye', 'beclient', 'equ8', 'faceit', 'vanguard')
 
 
@@ -90,7 +92,14 @@ def absent_path(path):
         return True
     return False
 # Official Steam requirements: https://store.steampowered.com/app/1593500/
-DX11_ONLY_STEAM_APPS = {'1593500': 'God of War (2018)'}
+DX11_STEAM_EXECUTABLES = {'1593500': 'gow.exe', '1086940': 'bin/bg3_dx11.exe'}
+DX11_RELEASE_GUIDANCE = 'For DirectX 11 upscaling, select Model E with HelixSR 2.0.0 or HLX FSR 4 Lite with HelixSR 3.4.1.'
+
+
+def require_scaler_release(data, release):
+    if data.get('dx11_scaler') and release.get('version') not in ('2.0.0', '3.4.1'):
+        raise ValueError(DX11_RELEASE_GUIDANCE)
+
 LICENSE_REV = 'helixsr-local-nvidia-network-2026-10'
 AUTO_PACKAGE = object()
 CONFIG_LIMIT = 1 << 20
@@ -107,7 +116,8 @@ def license_key(release, variant_id=None):
 
 def require_model_release(selected, release):
     if (selected['id'] == hlx_fsr_release.VARIANT_ID) != hlx_fsr_release.modern(release):
-        raise ValueError('HLX FSR 4 needs the reviewed HelixSR 3.3.0 package. Model E needs HelixSR 2.0.0 or an older '
+        raise ValueError(f'HLX FSR 4 needs the reviewed HelixSR {hlx_fsr_release.LATEST.MODERN_VERSION} package. '
+                         'Model E needs HelixSR 2.0.0 or an older '
                          'reviewed release: the HLX DLSS (Model E) build in HelixSR 3.x is not reviewed by this plugin yet.')
 
 
@@ -593,7 +603,10 @@ class Manager:
     def assess(self, game, detailed=True, executable=None):
         root = safe_root(game['folder'])
         tree = scan_tree(root)
-        names = [(d / n, n.lower()) for d, ns in tree for n in ns]
+        # Paths only for the file names read below; large games list
+        # hundreds of thousands of asset files that none of these checks use.
+        names = [(d / n, lower) for d, ns in tree for n in ns
+                 for lower in (n.lower(),) if lower in ASSESSED_NAMES or lower.endswith('.exe')]
         inputs = sorted({INPUTS[n] for _, n in names if n in INPUTS})
         targets = [p for p, n in names if n in ('amd_fidelityfx_upscaler_dx12.dll', DLL)]
         exes = [p for p, n in names if n.endswith('.exe') and
@@ -601,7 +614,10 @@ class Manager:
                 not anti_cheat_name(n) and
                 not any(anti_cheat_name(part) for part in p.relative_to(root).parts[:-1])]
         exes.sort(key=lambda p: (p.name.lower().endswith('-win64-shipping.exe'), p.stat().st_size), reverse=True)
-        main = exes[0] if exes else None
+        dx11_path = DX11_STEAM_EXECUTABLES.get(str(game.get('appid'))) if game.get('source') == 'Steam' else None
+        dx11_exe = next((p for p in exes if p.relative_to(root).as_posix().lower() == dx11_path
+                         and pe_info(p)['arch'] == 'x64'), None) if dx11_path else None
+        main = dx11_exe or (exes[0] if exes else None)
         rec = self.record(game)
         if rec.get('route') == 'direct':
             # Existing installations retain their owned targets, even if a
@@ -624,6 +640,8 @@ class Manager:
                                     'direct' if targets else None)
         if not rec and self.cfg.get('route_preferences', {}).get(game['id']) == 'optiscaler' and main:
             route = 'optiscaler'
+        if dx11_exe and inputs and not rec and not direct_legacy:
+            route = 'optiscaler'
         # Native API discovery uses the original heuristic independently of an
         # OptiScaler executable choice. An existing receipt owns its target.
         eligible = []
@@ -631,7 +649,7 @@ class Manager:
             for candidate in exes:
                 checked_path(root, str(candidate.relative_to(root)))
                 info = pe_info(candidate)
-                if info['arch'] == 'x64':
+                if info['arch'] == 'x64' and (not dx11_path or candidate == dx11_exe):
                     eligible.append(dict(path=candidate.relative_to(root).as_posix(), dx12=info['dx12']))
         if executable is not None:
             if rec or route != 'optiscaler':
@@ -649,9 +667,11 @@ class Manager:
                 main = None
         target = Path(rec['target']) if rec else main.parent if main else None
         reasons, blocked = [], []
-        dx11_title = DX11_ONLY_STEAM_APPS.get(str(game.get('appid', ''))) if game.get('source') == 'Steam' else None
-        if dx11_title:
-            reasons.append(f'{dx11_title} uses DirectX 11 only. This plugin currently installs HelixSR only through its validated DirectX 12 route. Upstream HelixSR 2.0 Scaler supports DirectX 11 upscaling, but that route is not enabled here.')
+        dx11_scaler = bool(dx11_exe and main == dx11_exe and route == 'optiscaler' and inputs)
+        renderer_unsupported = bool(dx11_path and not dx11_scaler)
+        if renderer_unsupported:
+            reasons.append(f'DirectX 11 Scaler requires {dx11_path} (x64 Windows) and a detected upscaling input. '
+                           + DX11_RELEASE_GUIDANCE)
         if platform.machine().lower() not in ('x86_64', 'amd64'):
             blocked.append('HelixSR requires an x86_64 host')
         if os.name == 'posix' and os.geteuid() == 0:
@@ -667,10 +687,11 @@ class Manager:
             blocked.append('Main executable is not x64 Windows PE (32-bit, native Linux or unknown architecture)')
         confirmed_dx12 = self.has_confirmed_dx12(
             rec, main, main.relative_to(root).as_posix() if main else None)
-        if not dx11_title and route == 'optiscaler' and not (main and pe_info(main)['dx12']) and not confirmed_dx12:
+        if not dx11_path and route == 'optiscaler' and not (main and pe_info(main)['dx12']) and not confirmed_dx12:
             reasons.append('DX12 is not confirmed by executable imports; confirm the game runs DX12 before installation')
         directory_names = [str(d.relative_to(root)).lower() for d, _ in tree]
-        if any(anti_cheat_name(n) for _, n in names) or any(anti_cheat_name(n) for n in directory_names):
+        if (any(anti_cheat_name(n) for _, ns in tree for n in ns)
+                or any(anti_cheat_name(n) for n in directory_names)):
             blocked.append('Anti-cheat files detected; injection is blocked')
         if game.get('manifest'):
             from library import vdf
@@ -707,7 +728,7 @@ class Manager:
             except ValueError as exc:
                 blocked.append(str(exc))
         if detailed:
-            aware = awareness(dict(game, managed=bool(rec), enabled=rec.get('enabled', False), scaler_proxy=proxy_status),
+            aware = awareness(dict(game, dx11_scaler=dx11_scaler, managed=bool(rec), enabled=rec.get('enabled', False), scaler_proxy=proxy_status),
                               tree, self.home, route, target)
         else:
             # Library rows only need the compatibility assessment. Read logs,
@@ -727,11 +748,11 @@ class Manager:
                                                   non_file_blocked, blocked)
         # HLX FSR 4 replaces only the split FSR 3.1 upscaler DLL. Older combined DLLs need Scaler.
         hlx_direct = (all(p.name.lower() == HLX_SPLIT_DLL for p in targets) if route == 'direct' and targets else None)
-        data = dict(game, compatibility='blocked' if blocked else 'unsupported' if dx11_title else 'candidate' if route else 'unsupported',
+        data = dict(game, compatibility='blocked' if blocked else 'unsupported' if renderer_unsupported else 'candidate' if route else 'unsupported',
                     reasons=blocked + reasons, route=route, inputs=inputs, target=str(target) if target else None,
                     targets=[str(p) for p in targets], main_exe=str(main) if main else None,
-                    renderer_unsupported=bool(dx11_title), executable_choices=[] if dx11_title else eligible,
-                    executable_selection_needed=bool(not dx11_title and eligible and not rec and blocked == [
+                    dx11_scaler=dx11_scaler, renderer_unsupported=renderer_unsupported, executable_choices=[] if renderer_unsupported else eligible,
+                    executable_selection_needed=bool(not renderer_unsupported and eligible and not rec and blocked == [
                         'Main executable is not x64 Windows PE (32-bit, native Linux or unknown architecture)']),
                     selected_executable=(main.relative_to(root).as_posix() if main else
                                          rec.get('selected_executable')) if route == 'optiscaler' else None,
@@ -743,7 +764,7 @@ class Manager:
                     recovery_available=self.recovery_available(game), steam_build_review=steam_build_review,
                     restore_eligible=restore_eligible,
                     repair_eligible=bool(repair_files), repair_files=repair_files,
-                    dx12_confirmation_needed=(not dx11_title and route == 'optiscaler'
+                    dx12_confirmation_needed=(not dx11_path and route == 'optiscaler'
                                               and not (main and pe_info(main)['dx12'])
                                               and not confirmed_dx12),
                     hlx_direct_supported=hlx_direct, scaler_proxy=proxy_status,
@@ -902,6 +923,9 @@ class Manager:
 
     def game_settings(self, game, rec=None):
         rec = self.record(game) if rec is None else rec
+        if (rec.get('enabled') and rec.get('route') == 'optiscaler' and game.get('source') == 'Steam'
+                and str(game.get('appid')) in DX11_STEAM_EXECUTABLES):
+            return dict(available=False, reason='DirectX 11 upscaling uses the Scaler FFX bridge. Frame generation is off. Check the active upscaler in the in-game Scaler menu.')
         if not (rec.get('enabled') and (helix20_release.modern(rec) or hlx_fsr_release.modern(rec)) and rec.get('route') == 'optiscaler'):
             return dict(available=False, reason='Install and enable HelixSR 2.0 (Model E) or 3.2 (HLX FSR 4) with Scaler to edit provider settings.')
         try:
@@ -1130,6 +1154,7 @@ class Manager:
             if data['compatibility'] != 'candidate':
                 raise ValueError('; '.join(data['reasons']))
             self.validate_install_executable(data)
+            require_scaler_release(data, release)
             if (hlx_fsr_release.modern(release) and data['route'] == 'optiscaler' and not data.get('managed')
                     and not data.get('inputs') and not any(pe_info(Path(p)).get('ffx') for p in data.get('targets', []))):
                 raise ValueError('HLX Scaler requires a detected DLSS, XeSS or FSR input. A DX12 executable alone does not establish an upscaling route.')
@@ -1164,7 +1189,9 @@ class Manager:
                         warning=self.native_install_warning(data) + ('You explicitly selected the reviewed HelixSR 1.8.1 compatibility release. '
                                  'This does not install the latest upstream 1.9 Scaler engine. '
                                  if choice == COMPATIBLE_CHOICE else '') +
-                                ('Fetch the pinned HelixSR release and verify the SDK-built HLX provider. The native fallback may run on unsupported hardware. No HelixSR FG is included. Close the game.'
+                                ('Fetch the pinned HelixSR release and verify the SDK-built HLX provider. The native fallback may run on unsupported hardware. '
+                                 + ('With Scaler, HelixSR FG comes with it and stays off until you select it. '
+                                    if hlx_fsr_release.for_record(release).FG else 'No HelixSR FG is included. ') + 'Close the game.'
                                  if hlx_fsr_release.modern(release) else 'Download required files, prepare the local network and install or update HelixSR for this game. Existing native HelixSR is imported first. Close the game. Frame generation is preserved.'))
 
     def execute_latest(self, token):
@@ -1432,30 +1459,45 @@ class Manager:
             # Work is exclusively owned by this job. Logs and successful package remain.
             shutil.rmtree(work, ignore_errors=True)
 
+    def _download_archive(self, release, archive, job):
+        request = urllib.request.Request(release['url'], headers={'User-Agent': 'HelixSR-Decky'})
+        hint = ('Check for an update to HelixSR Decky under Plugin updates.'
+                if release.get('metadata_source') == 'reviewed-release' else 'Check upstream updates.')
+        for attempt in range(2):
+            if self.cancel.is_set():
+                raise ValueError('Cancelled')
+            if attempt:
+                job['message'] = 'Incomplete release download; retrying from the beginning'
+            size = 0
+            with urllib.request.urlopen(request, timeout=30, context=https_context()) as response, archive.open('wb') as out:
+                while True:
+                    if self.cancel.is_set():
+                        raise ValueError('Cancelled')
+                    try:
+                        chunk = response.read(1 << 20)
+                    except (http.client.IncompleteRead, ConnectionError, TimeoutError):
+                        break
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > release['size']:
+                        raise ValueError('Release exceeds advertised size. No game files were changed. ' + hint)
+                    out.write(chunk)
+            if self.cancel.is_set():
+                raise ValueError('Cancelled')
+            if size == release['size']:
+                if sha(archive) != release['sha256']:
+                    raise ValueError('Release SHA256 mismatch. No game files were changed. ' + hint)
+                return
+        raise ValueError(f"Release download incomplete after two attempts ({size} of {release['size']} bytes on "
+                         f"the last attempt). Check the connection and retry. {hint} No game files were changed.")
+
     def _download_and_build(self, release, selected, companion, work, archive, package, modern, job):
         """Download the official release into work and build its network; returns the model identity."""
         job['message'] = 'Downloading official release'
         if shutil.disk_usage(companion).free < (3 << 30):
             raise ValueError('At least 3 GiB free space is required for preparation')
-        with urllib.request.urlopen(urllib.request.Request(release['url'], headers={'User-Agent': 'HelixSR-Decky'}), timeout=30, context=https_context()) as response, archive.open('wb') as out:
-            size = 0
-            while True:
-                if self.cancel.is_set():
-                    raise ValueError('Cancelled')
-                chunk = response.read(1 << 20)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > release['size']:
-                    raise ValueError('Release exceeds advertised size')
-                out.write(chunk)
-        if size != release['size'] or sha(archive) != release['sha256']:
-            if release.get('metadata_source') == 'reviewed-release':
-                # Upstream sometimes rebuilds a release in place; only a plugin update can review the new files.
-                raise ValueError(f"Release SHA256 or size mismatch: upstream re-published HelixSR {release['version']} "
-                                 'after this plugin version reviewed it. No game files were changed. Update HelixSR Decky '
-                                 'under Plugin updates, then install again.')
-            raise ValueError('Release SHA256 or size mismatch; upstream may have replaced the archive. Check for updates and retry')
+        self._download_archive(release, archive, job)
         if hlx_fsr_release.modern(release):
             # Only consume individually pinned members. Do not run setup, fetch a driver,
             # or execute the Model E converter to prepare the SDK-built FSR payload.
@@ -1670,6 +1712,7 @@ class Manager:
         if not package:
             raise ValueError('Exact installed package is unavailable; use Update HelixSR and review the change'
                              if action in ('enable', 'repair') else 'Prepare HelixSR on this drive first')
+        require_scaler_release(data, package[2])
         if not self._verify_package_payloads(package, data['route']):
             raise ValueError('Prepared package manifest is incomplete or changed. Rebuild required.')
         for n, expected in package[2]['files'].items():
@@ -1720,6 +1763,7 @@ class Manager:
                 paths.append(fg)
         files = {}
         files['route'] = data['route']
+        files['dx11_scaler'] = data.get('dx11_scaler', False)
         files['target'] = data.get('target')
         files['selected_executable'] = data.get('selected_executable')
         executable = data.get('main_exe')
@@ -1891,6 +1935,8 @@ class Manager:
                                        variant_id=rec['variant']['id'] if valid_variant(rec.get('variant')) else None,
                                        selection=rec.get('package_selection') if action in ('enable', 'repair') else None,
                                        installed=rec if action in ('enable', 'repair') and not rec.get('package_selection') else None)
+        if package and action in ('install', 'update', 'enable', 'repair'):
+            require_scaler_release(data, package[2])
         paths = self.planned_paths(game, data, action, package)
         size = sum((root / p).stat().st_size for p in paths if (root / p).is_file())
         if shutil.disk_usage(root).free < size * 3 + (128 << 20):
@@ -2240,11 +2286,12 @@ class Manager:
         dst.parent.mkdir(parents=True, exist_ok=True)
         temp = dst.with_name(dst.name + '.helixsr-decky.tmp')
         try:
+            # A read-only temporary copy left by a crash cannot be overwritten in place.
+            temp.unlink(missing_ok=True)
             shutil.copy2(src, temp)
             if sha(src) != expected or sha(temp) != expected:
                 raise ValueError('Copy verification failed')
-            with temp.open('r+b') as f:
-                os.fsync(f.fileno())
+            sync_file(temp)
             os.replace(temp, dst)
             sync_directory(dst.parent)
         finally:
@@ -2260,11 +2307,11 @@ class Manager:
         dst.parent.mkdir(parents=True, exist_ok=True)
         temp = dst.with_name(dst.name + '.helixsr-decky.tmp')
         try:
+            temp.unlink(missing_ok=True)
             shutil.copy2(src, temp)
             if sha(src) != expected or sha(temp) != expected:
                 raise ValueError('Repair copy verification failed')
-            with temp.open('r+b') as f:
-                os.fsync(f.fileno())
+            sync_file(temp)
             try:
                 os.link(temp, dst)
             except FileExistsError as exc:
@@ -2540,6 +2587,10 @@ class Manager:
             configured = (adapter.configuration(template if source is None else source, template, previous_version=previous_version)
                           if helix20_release.modern(package_record) or hlx_fsr_release.modern(package_record) else
                           adapter.configuration(template if source is None else source, template))
+            if data.get('dx11_scaler'):
+                from optiscaler_setup import pin_config
+                configured = pin_config(configured, template, [('Dx11Upscaler', 'ffx_12')])
+                configured = helix_settings.update_settings(configured, {'provider': 'off'})
             pairs = scaler_proxy.remap(release_adapter(package_record).scaler_pairs(), scaler_proxy.recorded(rec))
             modern_paths = {str((target / dest).relative_to(root)) for _, dest in pairs}
             modern_paths |= {str((target / name).relative_to(root)) for name in ('OptiScaler.ini', 'HelixSR/helixsr-install.json')}
